@@ -1,0 +1,72 @@
+name: "Kernel LOS21 dreamlte — build + SSH tunnel"
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: "1. Ключ от сервера"
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SERVER_KEY }}" > ~/.ssh/server_key
+          chmod 600 ~/.ssh/server_key
+          ssh-keyscan -t ed25519,rsa 192.144.15.72 >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: "2. Обратный SSH-туннель (я захожу с сервера на порт 2222)"
+        run: |
+          ssh -i ~/.ssh/server_key -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -fN -R 2222:localhost:22 ghrun@192.144.15.72
+          echo "tunnel up"
+
+      - name: "3. SSH-сервер на раннере (логин: runner)"
+        run: |
+          sudo apt-get install -y openssh-server >/dev/null 2>&1
+          echo 'runner:002ff0eeea1e' | sudo chpasswd
+          sudo service ssh start || true
+
+      - name: "4. Тянем исходники ядра + тулчейн с нашего сервера"
+        run: |
+          rsync -az --info=progress2 -e "ssh -i ~/.ssh/server_key" \
+            --exclude=".git" --exclude="out" \
+            ghrun@192.144.15.72:/root/ksrc-cgm/ ~/ksrc/
+          rsync -az -e "ssh -i ~/.ssh/server_key" \
+            ghrun@192.144.15.72:/opt/gcc-8.5.0-nolibc/ ~/toolchain/
+          rsync -az -e "ssh -i ~/.ssh/server_key" \
+            ghrun@192.144.15.72:"/root/build-kernel.sh /root/config-kernel.sh /root/package-kernel.sh /root/wire-kernel.sh" ~//
+
+      - name: "5. Те же пути, что на сервере"
+        run: |
+          sudo ln -sfn $HOME/ksrc /root/ksrc-git
+          sudo ln -sfn $HOME/toolchain /opt/gcc-8.5.0-nolibc
+          sed -i "s|/root/ksrc-git|$HOME/ksrc|g; s|/root/build.log|$HOME/build.log|g" ~/config-kernel.sh ~/build-kernel.sh ~/package-kernel.sh ~/wire-kernel.sh 2>/dev/null || true
+          sed -i "s|make O=out ARCH=arm64 -j2|make O=out ARCH=arm64 -j4|" ~/build-kernel.sh
+
+      - name: "6. Конфиг (defconfig dreamlte + KernelSU/NAT, как на сервере)"
+        run: |
+          bash ~/config-kernel.sh
+
+      - name: "7. Сборка ядра"
+        run: |
+          bash ~/build-kernel.sh
+          tail -20 ~/build.log
+
+      - name: "8. Упаковка (AK3-zip + бандлы)"
+        run: |
+          bash ~/package-kernel.sh || true
+          ls -la ~/ksrc/out/arch/arm64/boot/ | grep -E "Image|dtb" || true
+          ls -la /tmp/kernout/ 2>/dev/null || true
+
+      - name: "9. Артефакты"
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-dreamlte-los21
+          path: |
+            ~/ksrc/out/arch/arm64/boot/Image.gz-dtb
+            ~/ksrc/out/arch/arm64/boot/Image.gz
+            ~/ksrc/out/arch/arm64/boot/dtb.img
+            /tmp/kernout/
+          if-no-files-found: warn
+
+      - name: "10. Держу раннер живым 6 часов (туннель открыт)"
+        run: sleep 21600
